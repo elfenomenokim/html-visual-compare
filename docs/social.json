@@ -1,0 +1,16 @@
+{
+  "name": "html-visual-compare",
+  "sentence": "A command-line tool and Python library that score and report the visual difference between two pages.",
+  "tag": "PYTHON · PLAYWRIGHT",
+  "terminal": [
+    "$ html-visual-compare --reference …",
+    "1440 px  likeness 98.74",
+    " 768 px  likeness 97.75",
+    " 390 px  likeness 95.99"
+  ],
+  "flow": [
+    "Capture both pages at each width",
+    "Score layout and pixels",
+    "Report with every change marked"
+  ]
+}

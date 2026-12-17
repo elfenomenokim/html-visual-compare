@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- One comparison now uses one headless browser for all its captures; each capture opens a fresh
+  context in it. On macOS it starts the installed Chrome with GPU and falls back to Playwright's
+  Chromium.
+
 ## [0.2.0] - 2026-11-20
 
 ### Added

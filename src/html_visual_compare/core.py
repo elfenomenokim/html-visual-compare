@@ -23,6 +23,7 @@ the image signal alone.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -112,6 +113,27 @@ def _launch_persistent_context(pw, profile_dir: str, width: int, height: int, br
     return pw.chromium.launch_persistent_context(**kwargs)
 
 
+def _launch_browser(pw, browser: str | None):
+    """One headless browser for every capture of a comparison; each capture opens its own fresh context in it.
+
+    On darwin installed Chrome with GPU; fall back to the bundled shell when missing. No signed-in profile.
+    """
+    base_args = ["--password-store=basic", "--use-mock-keychain"]
+    if sys.platform == "darwin":
+        gpu_args = _gpu_args(base_args)
+        try:
+            if browser is None:
+                return pw.chromium.launch(channel="chrome", headless=True, args=gpu_args)
+            return pw.chromium.launch(executable_path=browser, headless=True, args=gpu_args)
+        except Exception:
+            pass
+    kwargs = dict(headless=True, args=base_args)
+    exe = browser if browser is not None else chrome_path()
+    if exe:
+        kwargs["executable_path"] = exe
+    return pw.chromium.launch(**kwargs)
+
+
 def crop_top(image_path: Path, keep: int) -> None:
     """Cut a saved capture to its top `keep` pixels, matching a caller's stored crops."""
     from PIL import Image
@@ -122,9 +144,28 @@ def crop_top(image_path: Path, keep: int) -> None:
         image.crop((0, 0, image.width, keep)).save(image_path, "PNG", optimize=True)
 
 
+def _shoot(page, url: str, image_path: Path, timeout: int, keep_height: int | None) -> tuple[dict, str | None]:
+    page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+    page.evaluate("document.fonts.ready")
+    page.wait_for_timeout(350)
+    layout = page.evaluate(LAYOUT_JS)
+    page.screenshot(path=str(image_path), full_page=True, animations="disabled", timeout=timeout)
+    if keep_height:
+        crop_top(image_path, keep_height)
+    return layout, page.url
+
+
 def capture(url: str, width: int, image_path: Path, profile: Path, timeout: int,
             *, browser: str | None = None, height: int = VIEWPORT_HEIGHT,
-            keep_height: int | None = None) -> tuple[dict, str | None]:
+            keep_height: int | None = None, session=None) -> tuple[dict, str | None]:
+    """One capture. With session (a browser from _launch_browser) it opens a fresh context in that browser;
+    without one it starts and closes a throwaway browser of its own."""
+    if session is not None:
+        context = session.new_context(viewport={"width": width, "height": height}, device_scale_factor=1)
+        try:
+            return _shoot(context.new_page(), url, image_path, timeout, keep_height)
+        finally:
+            context.close()
     from playwright.sync_api import sync_playwright
 
     profile.parent.mkdir(parents=True, exist_ok=True)
@@ -132,15 +173,7 @@ def capture(url: str, width: int, image_path: Path, profile: Path, timeout: int,
         with sync_playwright() as p:
             context = _launch_persistent_context(p, profile_dir, width, height, browser)
             try:
-                page = context.pages[0] if context.pages else context.new_page()
-                page.goto(url, wait_until="domcontentloaded", timeout=timeout)
-                page.evaluate("document.fonts.ready")
-                page.wait_for_timeout(350)
-                layout = page.evaluate(LAYOUT_JS)
-                page.screenshot(path=str(image_path), full_page=True, animations="disabled", timeout=timeout)
-                if keep_height:
-                    crop_top(image_path, keep_height)
-                return layout, page.url
+                return _shoot(context.pages[0] if context.pages else context.new_page(), url, image_path, timeout, keep_height)
             finally:
                 context.close()
 
@@ -336,16 +369,48 @@ def compare(
     ref_url = page_url(reference) if reference else None
     cand_url = page_url(str(candidate or candidate_html))
     results = []
+    # Every capture of this comparison shares one browser instance (owner rule: reuse one instance).
+    stack = contextlib.ExitStack()
+    session = None
+
+    def shared():
+        nonlocal session
+        if session is None:
+            from playwright.sync_api import sync_playwright
+
+            session = _launch_browser(stack.enter_context(sync_playwright()), browser)
+            stack.callback(session.close)
+        return session
+
+    with stack:
+        results = _compare_widths(widths, keeps, out, cand_url, ref_url, ref_images, timeout_ms, browser,
+                                  viewport_height, diff_threshold, shared)
+    (out / "results.json").write_text(
+        json.dumps({"schema": "visual-compare/1", "widths": list(widths),
+                    "keep_heights": [keeps[width] for width in widths], "results": results},
+                   indent=2, ensure_ascii=False), encoding="utf-8")
+    write_report(out, results, title=title)
+    return {"output_dir": str(out), "report": str(out / "report.html"),
+            "results": [{k: r[k] for k in ("width", "layout_similarity", "image_similarity", "likeness")}
+                        for r in results]}
+
+
+def _compare_widths(widths, keeps, out: Path, cand_url: str, ref_url: str | None, ref_images, timeout_ms: int,
+                    browser: str | None, viewport_height: int, diff_threshold: int, shared) -> list[dict]:
+    from PIL import Image
+
+    results = []
     for width in widths:
         keep = keeps[width]
         candidate_path = out / f"candidate-{width}.png"
         candidate_layout, candidate_final = capture(
             cand_url, width, candidate_path, out / "profiles" / f"candidate-{width}",
-            timeout_ms, browser=browser, height=viewport_height, keep_height=keep)
+            timeout_ms, browser=browser, height=viewport_height, keep_height=keep, session=shared())
         if ref_url:
             ref_path = out / f"reference-{width}.png"
             _, ref_final = capture(ref_url, width, ref_path, out / "profiles" / f"reference-{width}",
-                                  timeout_ms, browser=browser, height=viewport_height, keep_height=keep)
+                                  timeout_ms, browser=browser, height=viewport_height, keep_height=keep,
+                                  session=shared())
         else:
             ref_path = ref_images[width]
             ref_final = None
@@ -371,14 +436,7 @@ def compare(
             "candidate_image": candidate_path.name, "diff_image": diff_name,
             "reference_url": ref_final, "candidate_url": candidate_final,
             "candidate_layout": candidate_layout, "regions": regions[:20]})
-    (out / "results.json").write_text(
-        json.dumps({"schema": "visual-compare/1", "widths": list(widths),
-                    "keep_heights": [keeps[width] for width in widths], "results": results},
-                   indent=2, ensure_ascii=False), encoding="utf-8")
-    write_report(out, results, title=title)
-    return {"output_dir": str(out), "report": str(out / "report.html"),
-            "results": [{k: r[k] for k in ("width", "layout_similarity", "image_similarity", "likeness")}
-                        for r in results]}
+    return results
 
 
 def parse_widths(value: str) -> tuple[int, ...]:
