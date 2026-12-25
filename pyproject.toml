@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "html-visual-compare"
-version = "0.2.0"
-description = "A command-line tool and Python library that screenshot a reference and a candidate page, then score and report the visual difference."
+version = "0.2.1"
+description = "Visual comparison CLI and Python library for web pages: screenshot a reference and your page at each width, score the difference and box what changed (Playwright)."
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"

@@ -1,6 +1,6 @@
 {
   "name": "html-visual-compare",
-  "sentence": "A command-line tool and Python library that score and report the visual difference between two pages.",
+  "sentence": "Does your page match the design? A score per width, with every change boxed.",
   "tag": "PYTHON · PLAYWRIGHT",
   "terminal": [
     "$ html-visual-compare --reference …",
